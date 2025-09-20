@@ -1,0 +1,552 @@
+"""
+app.py
+
+Single-file Streamlit app implementing an MVP of:
+Automated Resume Relevance Check System
+
+Features:
+- Upload job description (text or file)
+- Upload resume files (PDF or DOCX)
+- Extract text from resumes
+- Hard keyword & fuzzy matching
+- Semantic similarity via embeddings (OpenAI or local fallback)
+- Weighted scoring and verdict
+- Store results in SQLite
+- Dashboard to view / filter / export results
+
+NOTE:
+- For OpenAI embeddings, set OPENAI_API_KEY env var or paste key in the UI.
+- For offline embeddings fallback, the app uses sentence-transformers if available.
+
+Author: ChatGPT (GPT-5 Thinking mini)
+"""
+
+import os
+import re
+import io
+import sqlite3
+import base64
+from typing import List, Dict, Tuple, Optional
+from pathlib import Path
+import pandas as pd
+import numpy as np
+from difflib import SequenceMatcher
+
+import streamlit as st
+
+# Parsing libs
+import pdfplumber
+import docx2txt
+
+# NLP
+import spacy
+
+# Embeddings: try openai, fallback to sentence-transformers
+try:
+    import openai
+    OPENAI_LIB = True
+except Exception:
+    OPENAI_LIB = False
+
+try:
+    from sentence_transformers import SentenceTransformer
+    S_BERT_AVAILABLE = True
+except Exception:
+    S_BERT_AVAILABLE = False
+
+# Initialize spaCy (small model recommended)
+try:
+    nlp = spacy.load("en_core_web_sm")
+except Exception:
+    # If model not installed, inform user but continue (app will try to download on first run)
+    st = None  # placeholder to avoid linter complaint; actual Streamlit instance used later
+    nlp = None
+
+DB_PATH = "resume_eval.db"
+
+
+# -----------------------
+# Utility / Parsing
+# -----------------------
+def init_db(db_path: str = DB_PATH):
+    conn = sqlite3.connect(db_path, check_same_thread=False)
+    cur = conn.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS evaluations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        candidate_name TEXT,
+        filename TEXT,
+        resume_text TEXT,
+        job_title TEXT,
+        jd_text TEXT,
+        relevance_score REAL,
+        verdict TEXT,
+        missing_items TEXT,
+        suggestions TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    conn.commit()
+    return conn
+
+
+def extract_text_from_pdf(file_bytes: bytes) -> str:
+    text_parts = []
+    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+        for page in pdf.pages:
+            page_text = page.extract_text()
+            if page_text:
+                text_parts.append(page_text)
+    return "\n".join(text_parts)
+
+
+def extract_text_from_docx(file_bytes: bytes) -> str:
+    # docx2txt expects a path or file-like; it can accept temp file
+    tmp_path = "tmp_resume.docx"
+    with open(tmp_path, "wb") as f:
+        f.write(file_bytes)
+    text = docx2txt.process(tmp_path) or ""
+    try:
+        os.remove(tmp_path)
+    except Exception:
+        pass
+    return text
+
+
+def normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    # Basic cleaning
+    text = re.sub(r"\r\n|\r", "\n", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text)  # collapse empty lines
+    text = re.sub(r"[^\S\n]+", " ", text)  # replace multiple spaces (but keep newlines)
+    text = text.strip()
+    return text
+
+
+def extract_candidate_name_from_resume(text: str) -> str:
+    # Simple heuristic: first non-empty line(s), up to 3 words
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return "Unknown"
+    first = lines[0]
+    # If first line contains 'resume' or 'curriculum', skip to next
+    if re.search(r"resume|curriculum|cv", first, re.I) and len(lines) > 1:
+        first = lines[1]
+    # Heuristic: If first line contains email or phone, fallback
+    if re.search(r"@|\+?\d{7,}", first):
+        # search for a line that looks like a name
+        for line in lines[:5]:
+            if not re.search(r"@|\d{4,}", line):
+                return " ".join(line.split()[:3])
+        return "Unknown"
+    return " ".join(first.split()[:3])
+
+
+# -----------------------
+# JD parsing & skills extraction
+# -----------------------
+COMMON_SKILLS = [
+    "python", "java", "c++", "sql", "javascript", "react", "node.js", "aws", "azure",
+    "docker", "kubernetes", "linux", "git", "tensorflow", "pytorch", "nlp", "computer vision",
+    "data analysis", "excel", "power bi", "tableau", "matlab", "r", "bioinformatics",
+    "hcl", "html", "css", "rest api", "flask", "fastapi", "django"
+]
+
+
+def extract_skills_from_text(text: str, skill_list: Optional[List[str]] = None) -> List[str]:
+    if not text:
+        return []
+    if skill_list is None:
+        skill_list = COMMON_SKILLS
+    text_l = text.lower()
+    found = set()
+    for skill in skill_list:
+        # match word boundaries for multi-word skills too; allow minor punctuation differences
+        pattern = r"\b" + re.escape(skill.lower()) + r"\b"
+        if re.search(pattern, text_l):
+            found.add(skill)
+    # also try to pick out CAP words like AWS, SQL etc.
+    # naive token-based extract
+    tokens = re.findall(r"[A-Za-z0-9+#\.\-]{2,}", text)
+    for t in tokens:
+        tok_l = t.lower()
+        for skill in skill_list:
+            if tok_l == skill.lower():
+                found.add(skill)
+    return sorted(found)
+
+
+# -----------------------
+# Embeddings & similarity
+# -----------------------
+def load_openai(api_key: str):
+    if not OPENAI_LIB:
+        raise RuntimeError("openai library not available. Install openai with pip.")
+    openai.api_key = api_key
+    # test call omitted
+    return True
+
+
+def get_embedding_openai(text: str, model: str = "text-embedding-3-small") -> List[float]:
+    # NOTE: for production, chunk long texts or use batching.
+    resp = openai.Embedding.create(input=text, model=model)
+    return resp["data"][0]["embedding"]
+
+
+_sbert_model = None
+
+
+def ensure_sbert_model(name: str = "all-MiniLM-L6-v2"):
+    global _sbert_model, S_BERT_AVAILABLE
+    if _sbert_model is None:
+        if not S_BERT_AVAILABLE:
+            raise RuntimeError("sentence-transformers not available. Install sentence-transformers via pip.")
+        _sbert_model = SentenceTransformer(name)
+    return _sbert_model
+
+
+def get_embedding_sbert(text: str, model_name: str = "all-MiniLM-L6-v2") -> List[float]:
+    model = ensure_sbert_model(model_name)
+    vec = model.encode([text], show_progress_bar=False)[0]
+    return vec.tolist()
+
+
+def cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+    if a is None or b is None:
+        return 0.0
+    a = np.array(a, dtype=float)
+    b = np.array(b, dtype=float)
+    denom = (np.linalg.norm(a) * np.linalg.norm(b))
+    if denom == 0:
+        return 0.0
+    return float(np.dot(a, b) / denom)
+
+
+# -----------------------
+# Scoring logic
+# -----------------------
+def fuzzy_token_match_ratio(a: str, b: str) -> float:
+    # simple sequence matcher ratio
+    return SequenceMatcher(None, a.lower(), b.lower()).ratio()
+
+
+def compute_keyword_score(jd_skills: List[str], resume_skills: List[str]) -> float:
+    if not jd_skills:
+        return 0.0
+    jd_set = set([s.lower() for s in jd_skills])
+    resume_set = set([s.lower() for s in resume_skills])
+    match = jd_set.intersection(resume_set)
+    exact_score = len(match) / len(jd_set)
+    # fuzzy: for remaining JD skills, compute best fuzzy match from resume tokens
+    remaining = jd_set - match
+    fuzzy_total = 0.0
+    resume_tokens = list(resume_set)
+    for want in remaining:
+        best = 0.0
+        for candidate in resume_tokens:
+            r = fuzzy_token_match_ratio(want, candidate)
+            if r > best:
+                best = r
+        fuzzy_total += best
+    fuzzy_score = fuzzy_total / len(jd_set)
+    # Combine: exact weighted more
+    combined = (0.75 * exact_score) + (0.25 * fuzzy_score)
+    return float(combined)
+
+
+def compute_final_score(hard_score: float, semantic_score: float,
+                        hard_weight: float = 0.5, semantic_weight: float = 0.5) -> float:
+    # combine and scale to 0-100
+    raw = (hard_weight * hard_score) + (semantic_weight * semantic_score)
+    return float(round(raw * 100, 2))
+
+
+def verdict_from_score(score: float) -> str:
+    if score >= 75:
+        return "High"
+    elif score >= 45:
+        return "Medium"
+    else:
+        return "Low"
+
+
+def find_missing_items(jd_skills: List[str], resume_skills: List[str]) -> List[str]:
+    jd_lower = [s.lower() for s in jd_skills]
+    res_lower = [s.lower() for s in resume_skills]
+    missing = [s for s in jd_skills if s.lower() not in res_lower]
+    return missing
+
+
+def generate_suggestions(missing_skills: List[str], score: float) -> str:
+    suggestions = []
+    if missing_skills:
+        suggestions.append("Skills to add or emphasize on resume: " + ", ".join(missing_skills[:10]))
+    if score < 60:
+        suggestions.append("Consider tailoring your resume's skills and projects section to the JD. "
+                           "Add short project bullets showing measurable results (metrics).")
+    suggestions.append("Use clear skill headings (e.g., 'Technical Skills') and list tools/frameworks explicitly.")
+    return " ".join(suggestions)
+
+
+# -----------------------
+# Application UI & flow
+# -----------------------
+def main():
+    st.set_page_config(page_title="Resume Relevance Checker", layout="wide")
+    st.title("🚀 Automated Resume Relevance Check (MVP)")
+
+    # Initialize DB
+    conn = init_db()
+    cur = conn.cursor()
+
+    # Left: Inputs
+    with st.sidebar:
+        st.header("Upload / Config")
+        jd_option = st.radio("Job Description input", ["Paste JD text", "Upload JD file (txt / pdf / docx)"])
+        jd_text = ""
+        if jd_option == "Paste JD text":
+            jd_text = st.text_area("Paste job description here", height=200)
+        else:
+            jd_file = st.file_uploader("Upload JD file", type=["pdf", "docx", "txt"])
+            if jd_file:
+                data = jd_file.read()
+                if jd_file.type == "application/pdf":
+                    jd_text = extract_text_from_pdf(data)
+                elif jd_file.type in ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/msword") or jd_file.name.lower().endswith(".docx"):
+                    jd_text = extract_text_from_docx(data)
+                else:
+                    try:
+                        jd_text = data.decode("utf-8")
+                    except Exception:
+                        jd_text = ""
+        jd_text = normalize_text(jd_text)
+
+        st.markdown("---")
+        st.info("Embeddings & model settings")
+        use_openai = st.checkbox("Use OpenAI embeddings (recommended)", value=True)
+        openai_api_key = ""
+        if use_openai:
+            openai_api_key = st.text_input("OPENAI API KEY (or set as OPENAI_API_KEY env var)", type="password")
+            if not openai_api_key:
+                openai_api_key = os.environ.get("OPENAI_API_KEY", "")
+        use_sbert_fallback = st.checkbox("Allow local SBERT fallback if OpenAI not available", value=True)
+
+        st.markdown("---")
+        st.write("Scoring weights")
+        hard_w = st.slider("Hard match weight (keywords)", min_value=0.0, max_value=1.0, value=0.5, step=0.05)
+        soft_w = 1.0 - hard_w
+        st.caption(f"Semantic (soft) weight = {soft_w:.2f}")
+
+        st.markdown("---")
+        st.write("Resume files to evaluate")
+        resumes = st.file_uploader("Upload one or more resumes (pdf/docx)", accept_multiple_files=True, type=["pdf", "docx"])
+        st.markdown("---")
+        st.write("Database / Dashboard")
+        if st.button("Open dashboard (scroll to main area)"):
+            st.experimental_rerun()
+
+    # Main area: show JD preview and extracted JD skills
+    st.subheader("Job Description Preview")
+    if jd_text:
+        st.text_area("JD Text", jd_text, height=180)
+        # Very simple JD title extraction: first line
+        jd_title = jd_text.splitlines()[0] if jd_text.splitlines() else "Job Role"
+        extracted_jd_skills = extract_skills_from_text(jd_text)
+        st.write("Detected skills from JD (automatically):", extracted_jd_skills)
+    else:
+        jd_title = st.text_input("If you didn't give JD text, enter a Job Title manually", value="Sample Job Role")
+        extracted_jd_skills = []
+    st.markdown("---")
+
+    # Embeddings setup
+    embedding_mode = "none"
+    if use_openai and (openai_api_key or os.environ.get("OPENAI_API_KEY")):
+        try:
+            if OPENAI_LIB:
+                load_openai(openai_api_key)
+                embedding_mode = "openai"
+            else:
+                st.warning("OpenAI library not installed in this environment. Falling back if allowed.")
+                if use_sbert_fallback and S_BERT_AVAILABLE:
+                    embedding_mode = "sbert"
+                elif use_sbert_fallback:
+                    embedding_mode = "sbert_unavailable"
+                else:
+                    embedding_mode = "none"
+        except Exception as e:
+            st.warning(f"OpenAI init failed: {e}")
+            embedding_mode = "sbert" if use_sbert_fallback and S_BERT_AVAILABLE else "none"
+    else:
+        if use_sbert_fallback and S_BERT_AVAILABLE:
+            embedding_mode = "sbert"
+        elif use_sbert_fallback:
+            embedding_mode = "sbert_unavailable"
+        else:
+            embedding_mode = "none"
+
+    st.info(f"Embedding mode: {embedding_mode}")
+
+    # Process uploads
+    if resumes:
+        results = []
+        prog = st.progress(0)
+        total = len(resumes)
+        for i, r in enumerate(resumes):
+            prog.progress(int((i / total) * 100))
+            file_bytes = r.read()
+            filename = r.name
+            # Determine type
+            if filename.lower().endswith(".pdf"):
+                resume_text = extract_text_from_pdf(file_bytes)
+            else:
+                resume_text = extract_text_from_docx(file_bytes)
+            resume_text = normalize_text(resume_text)
+            candidate_name = extract_candidate_name_from_resume(resume_text)
+
+            # Extract skills from resume (simple)
+            resume_skills = extract_skills_from_text(resume_text)
+
+            # Hard score
+            hard_score = compute_keyword_score(extracted_jd_skills, resume_skills)
+
+            # Semantic score: embed JD and resume text and compute cosine
+            semantic_score = 0.0
+            embedding_failed = False
+            try:
+                if embedding_mode == "openai":
+                    # For long text, use summaries or only first N chars; here we use first 1500 chars each (demo)
+                    jd_short = jd_text[:1500] if jd_text else jd_title
+                    res_short = resume_text[:1500]
+                    jd_emb = get_embedding_openai(jd_short)
+                    res_emb = get_embedding_openai(res_short)
+                    semantic_score = cosine_similarity(np.array(jd_emb), np.array(res_emb))
+                elif embedding_mode == "sbert":
+                    jd_short = jd_text[:4000] if jd_text else jd_title
+                    res_short = resume_text[:4000]
+                    jd_emb = get_embedding_sbert(jd_short)
+                    res_emb = get_embedding_sbert(res_short)
+                    semantic_score = cosine_similarity(np.array(jd_emb), np.array(res_emb))
+                else:
+                    # No embedding engine: fallback to text overlap heuristic
+                    # Use TF ratio heuristic: fraction of jd words found in resume
+                    if jd_text:
+                        jd_words = set(re.findall(r"\w+", jd_text.lower()))
+                        res_words = set(re.findall(r"\w+", resume_text.lower()))
+                        if jd_words:
+                            semantic_score = len(jd_words & res_words) / len(jd_words)
+                        else:
+                            semantic_score = 0.0
+                    else:
+                        semantic_score = 0.0
+            except Exception as e:
+                embedding_failed = True
+                st.warning(f"Embedding error for {filename}: {e}")
+                semantic_score = 0.0
+
+            final_score = compute_final_score(hard_score, semantic_score, hard_w, soft_w)
+            verdict = verdict_from_score(final_score)
+            missing_items = find_missing_items(extracted_jd_skills, resume_skills)
+            suggestions = generate_suggestions(missing_items, final_score)
+
+            # Save in DB
+            cur.execute("""
+            INSERT INTO evaluations (candidate_name, filename, resume_text, job_title, jd_text,
+                                     relevance_score, verdict, missing_items, suggestions)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                candidate_name,
+                filename,
+                resume_text[:100000],  # truncate to keep DB reasonable
+                jd_title,
+                jd_text[:100000],
+                final_score,
+                verdict,
+                ",".join(missing_items),
+                suggestions
+            ))
+            conn.commit()
+
+            results.append({
+                "candidate_name": candidate_name,
+                "filename": filename,
+                "score": final_score,
+                "verdict": verdict,
+                "missing": missing_items,
+                "suggestions": suggestions,
+                "hard_score": round(hard_score * 100, 2),
+                "semantic_score": round(semantic_score * 100, 2)
+            })
+        prog.progress(100)
+        st.success("Processed all resumes. See results below.")
+
+        # Show results table
+        df = pd.DataFrame(results).sort_values("score", ascending=False)
+        st.subheader("Evaluation Results")
+        st.dataframe(df)
+
+        # Allow download CSV
+        csv = df.to_csv(index=False)
+        b64 = base64.b64encode(csv.encode()).decode()
+        st.markdown(f"[Download results as CSV](data:file/csv;base64,{b64})")
+
+    # Dashboard: view DB records, filter
+    st.markdown("---")
+    st.header("Placement Team Dashboard")
+    df_all = pd.read_sql_query("SELECT id, candidate_name, filename, relevance_score, verdict, missing_items, suggestions, created_at FROM evaluations ORDER BY created_at DESC", conn)
+    if df_all.empty:
+        st.info("No evaluations stored yet.")
+    else:
+        # filters
+        col1, col2, col3 = st.columns([2,1,1])
+        with col1:
+            name_q = st.text_input("Search candidate name / filename")
+        with col2:
+            min_score = st.slider("Min score", min_value=0, max_value=100, value=0)
+        with col3:
+            verdict_filter = st.selectbox("Verdict", options=["All", "High", "Medium", "Low"])
+        df_filtered = df_all.copy()
+        if name_q:
+            df_filtered = df_filtered[df_filtered["candidate_name"].str.contains(name_q, case=False, na=False) |
+                                      df_filtered["filename"].str.contains(name_q, case=False, na=False)]
+        df_filtered = df_filtered[df_filtered["relevance_score"] >= min_score]
+        if verdict_filter != "All":
+            df_filtered = df_filtered[df_filtered["verdict"] == verdict_filter]
+        st.dataframe(df_filtered)
+
+        # Show details on select
+        sel = st.selectbox("Select record to view details", options=list(df_filtered["id"].values))
+        if sel:
+            rec = pd.read_sql_query("SELECT * FROM evaluations WHERE id = ?", conn, params=(sel,))
+            if not rec.empty:
+                rec = rec.iloc[0].to_dict()
+                st.subheader(f"{rec['candidate_name']} — {rec['filename']}")
+                st.write("Score:", rec["relevance_score"], "Verdict:", rec["verdict"])
+                st.write("Missing items:", rec["missing_items"])
+                st.write("Suggestions:", rec["suggestions"])
+                st.write("Uploaded at:", rec["created_at"])
+                with st.expander("View resume text (truncated)"):
+                    st.text_area("Resume text", rec["resume_text"][:10000], height=300)
+
+    st.markdown("---")
+    st.write("MVP Notes:")
+    st.write("""
+    - This is a minimal yet production-oriented prototype.
+    - For production: handle file size limits, chunk large texts for embeddings, secure API keys,
+      rate-limit embedding calls, add user auth, and add RBAC for placement team.
+    - Consider using a vector DB (Pinecone/Chroma/FAISS) for fast semantic search across many resumes.
+    """)
+
+
+if __name__ == "__main__":
+    # Make sure spaCy model load is attempted at runtime (and give helpful message)
+    try:
+        if nlp is None:
+            import subprocess
+            subprocess.run(["python","-m","spacy","download","en_core_web_sm"], check=False)
+            import spacy
+            nlp = spacy.load("en_core_web_sm")
+    except Exception:
+        # Not critical for this MVP; spaCy improves parsing but app can run without it
+        pass
+    main()
